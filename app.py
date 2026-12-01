@@ -2,19 +2,52 @@ import os
 os.environ["HF_HUB_DISABLE_XET"] = "1"
 os.environ["TRANSFORMERS_VERBOSITY"] = "error"
 
+from transformers import AutoModelForCausalLM
+from transformers import PreTrainedModel
+from contextlib import contextmanager
+
 import json
 import time
+import gc
+import torch
 import streamlit as st
 import laya
 
 st.set_page_config(page_title="Laya Cyber Demo", page_icon="🛡️", layout="wide")
 
-# --- Caricamento modello in cache (evita ricaricamenti ad ogni click) ---
+@contextmanager
+def patch_hf_cpu_loading():
+    """Carica i modelli in bfloat16 ed evita l'errore 'meta tensor' su transformers v5+."""
+    orig_load = PreTrainedModel.from_pretrained.__func__
+
+    @classmethod
+    def _safe_load(cls, *args, **kwargs):
+        kwargs["low_cpu_mem_usage"] = False
+        kwargs["dtype"] = torch.bfloat16
+        kwargs.pop("device_map", None)
+        model = orig_load(cls, *args, **kwargs)
+        if hasattr(model, "tie_weights"):
+            model.tie_weights()
+        for mod in model.modules():
+            if any(p.is_meta for p in mod.parameters(recurse=False)) or any(
+                b.is_meta for b in mod.buffers(recurse=False)
+            ):
+                mod.to_empty(device="cpu", recurse=False)
+        return model
+
+    PreTrainedModel.from_pretrained = _safe_load
+    try:
+        yield
+    finally:
+        PreTrainedModel.from_pretrained = classmethod(orig_load)
+        
 @st.cache_resource(show_spinner="Caricamento motore Laya e pesi del Reader in corso...")
 def load_agent(reader_size: str):
-    if reader_size == "default (0.8B)":
-        return laya.Agent()
-    return laya.Agent(vegaml=reader_size)
+    gc.collect()
+    with patch_hf_cpu_loading():
+        if reader_size == "default (0.8B)":
+            return laya.Agent()
+        return laya.Agent(vegaml=reader_size, threads=1)
 
 def load_presets():
     if os.path.exists("prompts.json"):
@@ -32,6 +65,13 @@ with st.sidebar:
         index=0,
         help="0.8B è veloce e leggero (~1.7 GB). 4B offre migliore ragionamento zero-shot ma richiede ~10-14 GB di RAM."
     )
+
+    if "active_reader" not in st.session_state:
+        st.session_state["active_reader"] = reader_choice
+    elif st.session_state["active_reader"] != reader_choice:
+        load_agent.clear()
+        gc.collect()
+        st.session_state["active_reader"] = reader_choice
     
     agent = load_agent(reader_choice)
     
